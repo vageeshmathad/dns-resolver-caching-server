@@ -45,17 +45,30 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD signal) {
 }
 #endif
 
-// Client Transaction Task for Thread Pool
+// Client Transaction Task for Thread Pool with OS Priority Scheduling
 struct ClientTask {
     std::vector<uint8_t> buffer;
     sockaddr_in client_addr;
+    int priority = 2;   // 3 = HIGH (interactive RD=1), 2 = NORMAL, 1 = LOW (malformed/oversized)
+    uint64_t seq = 0;   // Monotonic sequence for FIFO tie-breaking within same priority
+
+    // Max-heap comparator: higher priority first; earlier seq first on tie
+    bool operator<(const ClientTask& other) const {
+        if (priority != other.priority) {
+            return priority < other.priority;
+        }
+        return seq > other.seq;
+    }
 };
 
-// Thread-Safe Worker Task Queue (Cross-Platform C++14 Thread Pool)
+// Thread-Safe Worker Task Queue with OS Priority Scheduling & Bounded Congestion Control
 class WorkerThreadPool {
 public:
+    static constexpr size_t MAX_QUEUE_CAPACITY = 2048;
+
     WorkerThreadPool(size_t num_workers, VMEngine& vm, SOCKET listen_socket, const std::string& cluster_id)
-        : vm_(vm), listen_socket_(listen_socket), cluster_id_(cluster_id), stopping_(false) {
+        : vm_(vm), listen_socket_(listen_socket), cluster_id_(cluster_id),
+          next_seq_(0), dropped_packets_(0), stopping_(false) {
         for (size_t i = 0; i < num_workers; ++i) {
             workers_.emplace_back(&WorkerThreadPool::worker_loop, this);
         }
@@ -65,12 +78,41 @@ public:
         stop();
     }
 
+    // Classify packet priority in O(1) without heap allocation
+    static int classify_priority(const std::vector<uint8_t>& buf) {
+        if (buf.size() < 12) return 1; // Malformed -> LOW
+        uint16_t flags = (static_cast<uint16_t>(buf[2]) << 8) | buf[3];
+        uint16_t qdcount = (static_cast<uint16_t>(buf[4]) << 8) | buf[5];
+        bool is_query = ((flags >> 15) & 1) == 0;
+        uint8_t opcode = (flags >> 11) & 0x0F;
+        bool rd = ((flags >> 8) & 1) != 0;
+        if (!is_query || opcode != 0 || qdcount == 0) return 1; // Non-standard -> LOW
+        if (rd && qdcount == 1 && buf.size() <= 128) return 3;   // Interactive lookup -> HIGH
+        return 2;                                                // Standard -> NORMAL
+    }
+
     void enqueue(ClientTask task) {
+        task.priority = classify_priority(task.buffer);
         {
             std::unique_lock<std::mutex> lock(queue_mtx_);
+            if (tasks_.size() >= MAX_QUEUE_CAPACITY) {
+                // Bounded congestion control: shed packet instead of unbounded buffering
+                uint64_t drops = ++dropped_packets_;
+                if (drops == 1 || drops % 100 == 0) {
+                    std::cerr << "[" << cluster_id_ << "] [CONGESTION] Queue at capacity ("
+                              << MAX_QUEUE_CAPACITY << "); shed priority-" << task.priority
+                              << " packet (total shed: " << drops << ")\n";
+                }
+                return;
+            }
+            task.seq = next_seq_++;
             tasks_.push(std::move(task));
         }
         queue_cv_.notify_one();
+    }
+
+    uint64_t dropped_count() const {
+        return dropped_packets_.load();
     }
 
     void stop() {
@@ -100,7 +142,7 @@ private:
                 if (stopping_ && tasks_.empty()) {
                     break;
                 }
-                task = std::move(tasks_.front());
+                task = tasks_.top();
                 tasks_.pop();
             }
 
@@ -169,8 +211,10 @@ private:
     std::string cluster_id_;
     std::mutex queue_mtx_;
     std::condition_variable queue_cv_;
-    std::queue<ClientTask> tasks_;
+    std::priority_queue<ClientTask> tasks_;
     std::vector<std::thread> workers_;
+    uint64_t next_seq_;
+    std::atomic<uint64_t> dropped_packets_;
     bool stopping_;
 };
 
@@ -194,6 +238,8 @@ static void print_banner(const std::string& cluster_id, const std::string& bind_
     std::cout << "  Engine Performance & Storage:\n";
     std::cout << "    • In-Memory Cache : " << capacity << " records capacity (Dual-Index LRU+Heap)\n";
     std::cout << "    • Worker Pool     : " << threads << " OS worker threads\n";
+    std::cout << "    • Scheduler       : OS Priority Queue + Bounded Congestion Control (Max: "
+              << WorkerThreadPool::MAX_QUEUE_CAPACITY << ")\n";
     std::cout << "    • Persistence DB  : dns_cache_" << cluster_id << ".db\n";
     std::cout << "===========================================================================\n";
     std::cout << "  Ready for client queries! (Press Ctrl+C to terminate gracefully)\n";

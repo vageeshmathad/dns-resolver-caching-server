@@ -383,6 +383,8 @@ if __name__ == "__main__":
     for i, arg in enumerate(args):
         if arg in ("-p", "--port") and i + 1 < len(args):
             server_port = int(args[i + 1])
+        elif arg in ("-H", "--host") and i + 1 < len(args):
+            server_host = args[i + 1]
         elif arg.isdigit():
             server_port = int(arg)
 
